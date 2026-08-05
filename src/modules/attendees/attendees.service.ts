@@ -15,6 +15,17 @@ import { UpdateAttendeesDto } from './dto/updateAttendees.dto';
 import { AttendeesStatus } from 'src/common/utils/types';
 import { KafkaService } from 'src/kafka/kafka.service';
 import { LoggerWinston } from 'src/common/logger/logger.util';
+import { CacheService } from 'src/cache/cache.service';
+
+const ATTENDEES_TTL_SECONDS = 180; // 3 min
+const USERATTENDEES_TTL_SECONDS = 300; // 5 min
+
+// Distinguishes the two 404 cases inside the cached userId-only branch of
+// getAttendees without letting NestJS exceptions leak into the loader (empty
+// results are never cached, so this must be resolved before the cache layer
+// sees the outcome).
+class UserNotFoundError extends Error {}
+class NoAttendeesFoundError extends Error {}
 
 @Injectable()
 export class AttendeesService {
@@ -22,6 +33,7 @@ export class AttendeesService {
     @InjectRepository(EventAttendees)
     private readonly eventAttendeesRepository: Repository<EventAttendees>,
     private readonly kafkaService: KafkaService,
+    private readonly cacheService: CacheService,
   ) {}
 
   async createAttendees(
@@ -102,6 +114,15 @@ export class AttendeesService {
     }));
 
     const results = await this.eventAttendeesRepository.save(eventAttendees);
+
+    await this.cacheService.invalidate(
+      [
+        `attendees:${eventAttendeesDTO.eventId}`,
+        ...userIds.map((userId) => `userattendeeslist:${userId}`),
+      ],
+      'AttendeesService.saveattendessRecord',
+    );
+
     return results;
   }
 
@@ -133,38 +154,43 @@ export class AttendeesService {
           .status(HttpStatus.OK)
           .send(APIResponse.success(apiId, attendees, 'OK'));
       } else if (userId) {
-        const query = `SELECT * FROM "Users" WHERE "userId"='${userId}'`;
-        const user = await this.eventAttendeesRepository.query(query);
-        if (user.length === 0) {
+        try {
+          const data = await this.cacheService.getOrLoad({
+            namespace: `userattendeeslist:${userId}`,
+            key: 'list',
+            ttlSeconds: USERATTENDEES_TTL_SECONDS,
+            loader: () => this.loadUserAttendees(userId),
+          });
           return response
-            .status(HttpStatus.NOT_FOUND)
-            .send(
-              APIResponse.error(
-                apiId,
-                'User not found',
-                'User Not Exist.',
-                'NOT_FOUND',
-              ),
-            );
+            .status(HttpStatus.OK)
+            .send(APIResponse.success(apiId, data, 'OK'));
+        } catch (e) {
+          if (e instanceof UserNotFoundError) {
+            return response
+              .status(HttpStatus.NOT_FOUND)
+              .send(
+                APIResponse.error(
+                  apiId,
+                  'User not found',
+                  'User Not Exist.',
+                  'NOT_FOUND',
+                ),
+              );
+          }
+          if (e instanceof NoAttendeesFoundError) {
+            return response
+              .status(HttpStatus.NOT_FOUND)
+              .send(
+                APIResponse.error(
+                  apiId,
+                  `No attendees found for this user Id : ${userId}`,
+                  'No attendees found.',
+                  'NOT_FOUND',
+                ),
+              );
+          }
+          throw e;
         }
-        const attendees = await this.eventAttendeesRepository.find({
-          where: { userId: userId },
-        });
-        if (!attendees || attendees.length === 0) {
-          return response
-            .status(HttpStatus.NOT_FOUND)
-            .send(
-              APIResponse.error(
-                apiId,
-                `No attendees found for this user Id : ${userId}`,
-                'No attendees found.',
-                'NOT_FOUND',
-              ),
-            );
-        }
-        return response
-          .status(HttpStatus.OK)
-          .send(APIResponse.success(apiId, { attendees, ...user[0] }, 'OK'));
       } else if (eventId) {
         const eventID = eventId;
         const attendees = [];
@@ -199,6 +225,21 @@ export class AttendeesService {
           ),
         );
     }
+  }
+
+  private async loadUserAttendees(userId: string) {
+    const query = `SELECT * FROM "Users" WHERE "userId"='${userId}'`;
+    const user = await this.eventAttendeesRepository.query(query);
+    if (user.length === 0) {
+      throw new UserNotFoundError();
+    }
+    const attendees = await this.eventAttendeesRepository.find({
+      where: { userId: userId },
+    });
+    if (!attendees || attendees.length === 0) {
+      throw new NoAttendeesFoundError();
+    }
+    return { attendees, ...user[0] };
   }
 
   async deleteAttendees(
@@ -272,6 +313,12 @@ export class AttendeesService {
         .from(EventAttendees)
         .where('"eventId" = :eventId', { eventId })
         .execute();
+      if (deletedAttendees.affected) {
+        await this.cacheService.invalidate(
+          `attendees:${eventId}`,
+          'AttendeesService.deleteEventAttendees',
+        );
+      }
       return deletedAttendees;
     } catch (e) {
       throw new BadRequestException('Event not deleted', e);
@@ -286,6 +333,12 @@ export class AttendeesService {
         .from(EventAttendees)
         .where('"userId" = :userId', { userId })
         .execute();
+      if (deletedAttendees.affected) {
+        await this.cacheService.invalidate(
+          `userattendeeslist:${userId}`,
+          'AttendeesService.deleteUserAttendees',
+        );
+      }
       return deletedAttendees;
     } catch (e) {
       throw new BadRequestException('users not deleted', e);
@@ -402,6 +455,10 @@ export class AttendeesService {
           throw result.reason;
         }
       });
+      await this.cacheService.invalidate(
+        `attendees:${eventId}`,
+        'AttendeesService.createAttendeesForRecurringEvents',
+      );
     } catch (e) {
       throw e;
     }
@@ -420,6 +477,10 @@ export class AttendeesService {
         this.createEventAttendeesRecord(userId, eventId, null, creatorId),
       );
       await this.eventAttendeesRepository.insert(attendeesRecords);
+      await this.cacheService.invalidate(
+        `attendees:${eventId}`,
+        'AttendeesService.createAttendeesForEvents',
+      );
     } catch (e) {
       throw e;
     }

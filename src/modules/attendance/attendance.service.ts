@@ -46,12 +46,12 @@ export class AttendanceService implements OnModuleInit {
 
   onModuleInit() {
     if (
-      !this.userServiceUrl.trim().length ||
-      !this.attendanceServiceUrl.trim().length ||
-      !this.onlineMeetingProvider.trim().length
+      !this.userServiceUrl?.trim().length ||
+      !this.attendanceServiceUrl?.trim().length ||
+      !this.onlineMeetingProvider?.trim().length
     ) {
       throw new InternalServerErrorException(
-        `${ERROR_MESSAGES.ENVIRONMENT_VARIABLES_MISSING}: USER_SERVICE, ATTENDANCE_SERVICE`,
+        `${ERROR_MESSAGES.ENVIRONMENT_VARIABLES_MISSING}: USER_SERVICE, ATTENDANCE_SERVICE, ONLINE_MEETING_ADAPTER`,
       );
     }
   }

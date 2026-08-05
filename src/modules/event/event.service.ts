@@ -47,6 +47,14 @@ import { compareArrays } from 'src/common/utils/functions.util';
 import * as moment from 'moment-timezone';
 import { LoggerWinston } from 'src/common/logger/logger.util';
 import { KafkaService } from 'src/kafka/kafka.service';
+import { CacheService } from 'src/cache/cache.service';
+import { hashKey } from 'src/cache/cache.util';
+
+const EVENT_TTL_SECONDS = 600; // 10 min
+const EVENTLIST_TTL_SECONDS = 180; // 3 min
+const EVENTDETAIL_TTL_SECONDS = 600; // 10 min
+const REPETITION_TTL_SECONDS = 300; // 5 min
+
 @Injectable()
 export class EventService {
   private readonly eventCreationLimit: number;
@@ -62,6 +70,7 @@ export class EventService {
     private readonly attendeesService: AttendeesService,
     private readonly configService: ConfigService,
     private readonly kafkaService: KafkaService,
+    private readonly cacheService: CacheService,
   ) {
     this.eventCreationLimit = this.configService.get<number>(
       'EVENT_CREATION_LIMIT',
@@ -116,6 +125,7 @@ export class EventService {
       apiId,
       createEventDto.createdBy,
     );
+    await this.cacheService.invalidate('eventlist', 'EventService.createEvent');
     this.publishEvent('created', createdEvent.res.eventId);
 
     return response
@@ -128,20 +138,45 @@ export class EventService {
     this.validateTimezone();
 
     const { filters } = requestBody;
+    const limit = requestBody.limit ? requestBody.limit : 1000;
+    const offset = requestBody.offset ? requestBody.offset : 0;
+
+    // Hash the DTO (not the SQL string) before the query is assembled, so
+    // the cache key only depends on the query's input shape.
+    const cacheKey = hashKey({ filters, limit, offset });
+
+    const { totalCount, events: finalResult } = await this.cacheService.getOrLoad(
+      {
+        namespace: 'eventlist',
+        key: cacheKey,
+        ttlSeconds: EVENTLIST_TTL_SECONDS,
+        loader: () => this.loadEvents(filters, limit, offset),
+      },
+    );
+
+    LoggerWinston.log(SUCCESS_MESSAGES.EVENTS_FETCHED_LOG, apiId, userId);
+    return response
+      .status(HttpStatus.OK)
+      .json(
+        APIResponse.success(apiId, { totalCount, events: finalResult }, 'OK`'),
+      );
+  }
+
+  private async loadEvents(filters, limit, offset) {
     const today = new Date();
 
-    let finalquery = `SELECT 
-      er."eventDetailId" AS "eventRepetition_eventDetailId", 
+    let finalquery = `SELECT
+      er."eventDetailId" AS "eventRepetition_eventDetailId",
       er."createdBy" AS "eventRepetition_createdBy",
-      er.*, 
-      e."eventId" AS "event_eventId", 
+      er.*,
+      e."eventId" AS "event_eventId",
       e."eventDetailId" AS "event_eventDetailId",
-      e.*, 
+      e.*,
       ed."eventDetailId" AS "eventDetail_eventDetailId",
-      ed.*, 
+      ed.*,
       COUNT(*) OVER() AS total_count
       FROM public."EventRepetition"  AS er
-      LEFT JOIN "EventDetails" AS ed ON er."eventDetailId"=ed."eventDetailId" 
+      LEFT JOIN "EventDetails" AS ed ON er."eventDetailId"=ed."eventDetailId"
       LEFT JOIN "Events" AS e ON er."eventId"=e."eventId"`;
 
     //User not pass any things then it show today and upcoming event
@@ -154,10 +189,6 @@ export class EventService {
     if (filters && Object.keys(filters).length > 0) {
       finalquery = await this.createSearchQuery(filters, finalquery);
     }
-
-    // Set default limit and offset if not provided
-    const limit = requestBody.limit ? requestBody.limit : 1000;
-    const offset = requestBody.offset ? requestBody.offset : 0;
 
     // Append LIMIT and OFFSET to the query
     finalquery += ` LIMIT ${limit} OFFSET ${offset}`;
@@ -179,12 +210,7 @@ export class EventService {
     if (finalResult.length === 0) {
       throw new NotFoundException(ERROR_MESSAGES.EVENT_NOT_FOUND);
     }
-    LoggerWinston.log(SUCCESS_MESSAGES.EVENTS_FETCHED_LOG, apiId, userId);
-    return response
-      .status(HttpStatus.OK)
-      .json(
-        APIResponse.success(apiId, { totalCount, events: finalResult }, 'OK`'),
-      );
+    return { totalCount, events: finalResult };
   }
 
   async createSearchQuery(filters, finalquery) {
@@ -594,6 +620,15 @@ export class EventService {
       currentEventRepetition.recurrencePattern,
     );
 
+    await this.cacheService.invalidate(
+      [
+        `event:${currentEventRepetition.eventId}`,
+        `repetition:${currentEventRepetition.eventId}`,
+        'eventlist',
+      ],
+      'EventService.deleteOldAndRecreateNewEvents',
+    );
+
     return {
       removedEvents,
       newlyAddedEvents,
@@ -607,6 +642,9 @@ export class EventService {
     oldRecurrencePattern,
     newRecurrencePattern,
   ) {
+    const oldEventId = currentEventRepetition.eventId;
+    const oldEventDetailId = currentEventRepetition.eventDetailId;
+
     // remove upcoming events
     const removedEvents = await this.removeEventsMoreThanOrEqualToDate(
       currentEventRepetition.startDateTime,
@@ -651,6 +689,19 @@ export class EventService {
       currentEventRepetition.eventDetailId,
       true,
     );
+
+    await this.cacheService.invalidate(
+      [
+        `event:${oldEventId}`,
+        `event:${newEvent.eventId}`,
+        `eventdetail:${oldEventDetailId}`,
+        `eventdetail:${newEventDetail.eventDetailId}`,
+        `repetition:${oldEventId}`,
+        'eventlist',
+      ],
+      'EventService.editThisAndFollowingEvents',
+    );
+
     return {
       removedEvents,
       newlyAddedEvents,
@@ -978,6 +1029,17 @@ export class EventService {
           eventRepetition,
         );
     }
+
+    await this.cacheService.invalidate(
+      [
+        `event:${eventAndEventDetails.newEvent.eventId}`,
+        `eventdetail:${eventAndEventDetails.newEventDetail.eventDetailId}`,
+        'eventlist',
+        `repetition:${eventAndEventDetails.newEvent.eventId}`,
+      ],
+      'EventService.handleAllEventUpdate',
+    );
+
     return { ...updateResult, event: eventAndEventDetails.newEvent };
   }
 
@@ -1072,6 +1134,7 @@ export class EventService {
         const numberOfEntryInEventReperationTable =
           await this.getEventRepetitionOccurrences(
             eventRepetition.eventDetailId,
+            event.eventId,
           );
 
         if (updateBody.onlineDetails) {
@@ -1169,6 +1232,7 @@ export class EventService {
         const numberOfEntryInEventRepetitionTable =
           await this.getEventRepetitionOccurrences(
             existingEventDetails.eventDetailId,
+            event.eventId,
           );
 
         if (numberOfEntryInEventRepetitionTable.length === 1) {
@@ -1205,6 +1269,17 @@ export class EventService {
       eventRepetition.updatedAt = new Date();
       await this.eventRepetitionRepository.save(eventRepetition);
     }
+
+    await this.cacheService.invalidate(
+      [
+        `event:${event.eventId}`,
+        `eventdetail:${eventRepetition.eventDetailId}`,
+        'eventlist',
+        `repetition:${event.eventId}`,
+      ],
+      'EventService.handleSpecificRecurrenceUpdate',
+    );
+
     return updateResult;
   }
 
@@ -1494,16 +1569,36 @@ export class EventService {
 
   async getEventRepetitionOccurrences(
     eventDetailId: string,
+    eventId?: string,
   ): Promise<EventRepetition[]> {
-    return this.eventRepetitionRepository.find({ where: { eventDetailId } });
+    const loader = () =>
+      this.eventRepetitionRepository.find({ where: { eventDetailId } });
+    if (!eventId) return loader();
+    return this.cacheService.getOrLoad({
+      namespace: `repetition:${eventId}`,
+      key: `occurrences:${eventDetailId}`,
+      ttlSeconds: REPETITION_TTL_SECONDS,
+      loader,
+    });
   }
 
   async getEventDetails(eventDetailId: string): Promise<EventDetail> {
-    return this.eventDetailRepository.findOne({ where: { eventDetailId } });
+    return this.cacheService.getOrLoad({
+      namespace: `eventdetail:${eventDetailId}`,
+      key: 'detail',
+      ttlSeconds: EVENTDETAIL_TTL_SECONDS,
+      loader: () =>
+        this.eventDetailRepository.findOne({ where: { eventDetailId } }),
+    });
   }
 
   async findEventById(eventId: string): Promise<Events> {
-    return this.eventRepository.findOne({ where: { eventId } });
+    return this.cacheService.getOrLoad({
+      namespace: `event:${eventId}`,
+      key: 'core',
+      ttlSeconds: EVENT_TTL_SECONDS,
+      loader: () => this.eventRepository.findOne({ where: { eventId } }),
+    });
   }
 
   async getFirstEvent(
@@ -1687,14 +1782,27 @@ export class EventService {
 
   async deleteEvent(eventId: string): Promise<DeleteResult> {
     const result = await this.eventRepository.delete({ eventId });
+    if (result.affected) {
+      await this.cacheService.invalidate(
+        [`event:${eventId}`, `repetition:${eventId}`, 'eventlist'],
+        'EventService.deleteEvent',
+      );
+    }
     this.publishEvent('deleted', eventId);
     return result;
   }
 
   async deleteEventDetail(eventDetailIds: string[]): Promise<DeleteResult> {
-    return this.eventDetailRepository.delete({
+    const result = await this.eventDetailRepository.delete({
       eventDetailId: In(eventDetailIds),
     });
+    if (result.affected) {
+      await this.cacheService.invalidate(
+        eventDetailIds.map((id) => `eventdetail:${id}`),
+        'EventService.deleteEventDetail',
+      );
+    }
+    return result;
   }
 
   async removePartiallyCreatedData(
