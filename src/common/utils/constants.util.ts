@@ -8,6 +8,8 @@ export const ERROR_MESSAGES = {
   INTERNAL_SERVER_ERROR: 'Internal Server Error',
   START_DATE_INVALID: 'Start and End date must be today or a future date',
   END_DATE_INVALID: 'End date time should be greater than start date time',
+  NO_UPCOMING_OCCURRENCE:
+    'No active occurrence found on or after the recurring start date of this event',
   REGISTRATION_DATE_INVALID: 'Registration date must be in the future',
   REGISTRATION_START_DATE_BEFORE_EVENT_DATE:
     'Registration start date must be before the event start date',

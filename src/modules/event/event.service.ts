@@ -362,6 +362,13 @@ export class EventService {
     if (!validationResult.isValid) {
       throw new BadRequestException(validationResult.message);
     }
+    // Either datetime can be updated on its own: take the other one from the
+    // existing record so that start/end are always validated and saved as a pair.
+    if (updateBody.startDatetime || updateBody.endDatetime) {
+      updateBody.startDatetime ??= eventRepetition.startDateTime.toISOString();
+      updateBody.endDatetime ??= eventRepetition.endDateTime.toISOString();
+    }
+
     let result;
     eventRepetition.updatedAt = new Date();
     eventRepetition.updatedBy = updateBody.updatedBy;
@@ -483,9 +490,8 @@ export class EventService {
           ) {
             // add or remove events and update end date in recpattern
             // and save current event with new time
-            return await this.editThisAndFollowingEvents(
+            return await this.deleteOldAndRecreateNewEvents(
               currentEventRepetition,
-              oldRecurrencePattern,
               newRecurrencePattern,
             );
           }
@@ -532,9 +538,8 @@ export class EventService {
       } else {
         // old start date is less than current date that means event started in past
 
-        return await this.editThisAndFollowingEvents(
+        return await this.deleteOldAndRecreateNewEvents(
           currentEventRepetition,
-          oldRecurrencePattern,
           newRecurrencePattern,
         );
       }
@@ -544,9 +549,8 @@ export class EventService {
       isWeekPatternSame
     ) {
       //  just time is different so just update time
-      return await this.editThisAndFollowingEvents(
+      return await this.deleteOldAndRecreateNewEvents(
         currentEventRepetition,
-        oldRecurrencePattern,
         newRecurrencePattern,
       );
     }
@@ -590,43 +594,133 @@ export class EventService {
     );
   }
 
+  // Regenerates the upcoming occurrences of the same event from the new recurrence
+  // pattern (recurringStartDate .. endCondition.value). Occurrences that already
+  // started are kept, and the eventId stays the same.
   async deleteOldAndRecreateNewEvents(
     currentEventRepetition,
     newRecurrencePattern,
   ) {
-    // delete old events associated with the eventId
-    const removedEvents = await this.eventRepetitionRepository.delete({
-      eventId: currentEventRepetition.eventId,
-    });
+    const now = new Date();
+    const eventId = currentEventRepetition.eventId;
+    const event = await this.findEventById(eventId);
+    if (!event) {
+      throw new BadRequestException(ERROR_MESSAGES.EVENT_NOT_FOUND);
+    }
+
+    // first slot to generate from: recurringStartDate, or the next upcoming slot
+    // with the same time of day when the series has already started
+    const startTime = newRecurrencePattern.recurringStartDate.split('T')[1];
+    let firstStart = newRecurrencePattern.recurringStartDate;
+    if (new Date(firstStart) <= now) {
+      firstStart = `${now.toISOString().split('T')[0]}T${startTime}`;
+      if (new Date(firstStart) <= now) {
+        const tomorrow = new Date(now);
+        tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+        firstStart = `${tomorrow.toISOString().split('T')[0]}T${startTime}`;
+      }
+    }
+
+    const endTime = currentEventRepetition.endDatetime.split('T')[1];
     currentEventRepetition['recurrencePattern'] = newRecurrencePattern;
-    currentEventRepetition['startDatetime'] =
-      newRecurrencePattern.recurringStartDate;
-    currentEventRepetition['endDatetime'] =
-      currentEventRepetition['startDatetime'].split('T')[0] +
-      'T' +
-      currentEventRepetition.endDatetime.split('T')[1];
+    currentEventRepetition.updatedAt = now;
 
-    currentEventRepetition.updatedAt = new Date();
-
-    // create new events
-    const newlyAddedEvents = await this.createRecurringEvents(
+    // timestamps are used exactly as sent in the request, without timezone conversion
+    const occurrences = this.generateOccurrencesAsSent(
       currentEventRepetition,
-      currentEventRepetition.eventId,
-      currentEventRepetition.eventDetailId,
-      true,
+      newRecurrencePattern,
+      firstStart,
+      startTime,
+      endTime,
+      event.eventDetailId,
+      eventId,
     );
 
-    await this.updateEventRepetitionPattern(
-      currentEventRepetition.eventId,
-      currentEventRepetition.recurrencePattern,
+    // fail before deleting anything if the new pattern produces no upcoming event
+    if (occurrences.length === 0) {
+      throw new BadRequestException(
+        ERROR_MESSAGES.RECURRENCE_PERIOD_INSUFFICIENT,
+      );
+    }
+    if (occurrences.length > this.eventCreationLimit) {
+      throw new BadRequestException(ERROR_MESSAGES.CREATION_COUNT_EXCEEDED);
+    }
+
+    const removedEvents = await this.removeEventsMoreThanOrEqualToDate(
+      now,
+      eventId,
     );
+
+    const newlyAddedEvents = await this.eventRepetitionRepository
+      .createQueryBuilder()
+      .insert()
+      .into('EventRepetition')
+      .values(occurrences)
+      .returning(['onlineDetails', 'erMetaData'])
+      .execute();
+
+    await this.updateEventRepetitionPattern(eventId, newRecurrencePattern);
 
     return {
       removedEvents,
       newlyAddedEvents,
-      newEvent: currentEventRepetition.eventId,
-      newEventDetail: currentEventRepetition.eventDetailId,
+      newEvent: eventId,
+      newEventDetail: event.eventDetailId,
     };
+  }
+
+  // Weekly occurrences from firstStart until endCondition.value. Start and end are the
+  // instants sent in the request (no timezone conversion); the configured timezone is
+  // only used to decide which weekday an occurrence falls on.
+  private generateOccurrencesAsSent(
+    template: EventRepetition,
+    pattern: RecurrencePatternDto,
+    firstStart: string,
+    startTime: string,
+    endTime: string,
+    eventDetailId: string,
+    eventId: string,
+  ): EventRepetition[] {
+    const durationMs =
+      new Date(`1970-01-01T${endTime}`).getTime() -
+      new Date(`1970-01-01T${startTime}`).getTime();
+    if (!(durationMs > 0)) {
+      throw new BadRequestException(ERROR_MESSAGES.END_DATE_INVALID);
+    }
+
+    const seriesEnd = new Date(pattern.endCondition.value);
+    const weekStart = (date: moment.Moment) =>
+      date.clone().startOf('week').valueOf();
+    const seriesWeek = weekStart(
+      moment.tz(pattern.recurringStartDate, this.timezone),
+    );
+    const interval = Math.max(Number(pattern.interval) || 1, 1);
+    const weekMs = 7 * 24 * 60 * 60 * 1000;
+
+    const occurrences: EventRepetition[] = [];
+    const cursor = moment.tz(firstStart, this.timezone);
+    while (cursor.valueOf() + durationMs <= seriesEnd.getTime()) {
+      const weeksFromStart = Math.round(
+        (weekStart(cursor) - seriesWeek) / weekMs,
+      );
+      if (
+        pattern.daysOfWeek.includes(cursor.day()) &&
+        weeksFromStart % interval === 0
+      ) {
+        const occurrence = this.createRepetitionOccurrence(
+          template as any,
+          eventDetailId,
+          eventId,
+          true,
+        );
+        occurrence.startDateTime = cursor.toDate();
+        occurrence.endDateTime = new Date(cursor.valueOf() + durationMs);
+        occurrences.push(occurrence);
+        if (occurrences.length > this.eventCreationLimit) break;
+      }
+      cursor.add(1, 'day');
+    }
+    return occurrences;
   }
 
   async editThisAndFollowingEvents(
@@ -890,14 +984,14 @@ export class EventService {
 
       const startDateOfCurrentEvent = startDateAndTimeOfCurrentEvent[0];
 
-      if (
-        startDate !== startDateOfCurrentEvent ||
-        endDate !== startDateOfCurrentEvent
-      ) {
-        throw new BadRequestException(
-          'Invalid Date passed for this recurring event',
-        );
-      }
+      // if (
+      //   startDate !== startDateOfCurrentEvent ||
+      //   endDate !== startDateOfCurrentEvent
+      // ) {
+      //   throw new BadRequestException(
+      //     'Invalid Date passed for this recurring event',
+      //   );
+      // }
 
       if (event.recurrencePattern?.frequency && updateBody.recurrencePattern) {
         // undefined , past or equal to previously given date
